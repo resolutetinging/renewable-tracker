@@ -1,27 +1,6 @@
 {
   "checked_at": "2026-12-17",
-  "items": [
-    {
-      "category": "ai_energy_impact",
-      "action": "add",
-      "target": "台灣",
-      "fields": {
-        "ai_development_status": "Formosa Plastics Group 計畫投資 45 億美元建置 80 MW AI 資料中心"
-      },
-      "reason": "新聞指出台灣化工公司計畫投資 AI 資料中心，屬於 AI 發展狀況的新增資訊",
-      "source": "https://w.media/title-formosa-plastics-group-plans-to-invest-us-4-5-billion-in-an-80-mw-ai-data-center/"
-    },
-    {
-      "category": "nuclear_profiles",
-      "action": "update",
-      "target": "美國",
-      "fields": {
-        "operating_plans": "Oklahoma nuclear innovation campus：選定於2026年在奧克拉荷馬州建置核能創新園區，涵蓋核電發電、燃料回收、放射性廢棄物管理與先進製造"
-      },
-      "reason": "新聞指出美國奧克拉荷馬州獲選設置核能創新園區，屬於新建設計與營運計畫，需加入美國的營運計畫欄位",
-      "source": "https://www.msn.com/en-us/news/other/oklahoma-selected-for-nuclear-innovation-campus-what-to-know/ar-AA2iEIe2?ocid=BingNewsVerp"
-    }
-  ],
+  "items": [],
   "no_change_summary": "",
   "no_change_detail_by_category": [
     "本週查證後，現有「電力管理現況（國際/台灣案例）」資料仍準確，無需異動。",
