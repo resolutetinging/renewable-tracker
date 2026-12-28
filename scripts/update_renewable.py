@@ -170,17 +170,6 @@ def smart_truncate(text, limit=160):
     return cut.rstrip() + '…'
 
 
-def build_monitored_snapshot(status):
-    """只把要監控的欄位餵給Groq，不含global_mix/historical_trend/renewable_breakdown/
-    carbon這類年度統計資料——避免LLM在沒有新一年度數字時被誘導硬湊異動。"""
-    return {
-        'smart_management': status.get('smart_management', {}),
-        'ai_energy_impact': status.get('ai_energy_impact', {}),
-        'nuclear_country_profiles': (status.get('nuclear') or {}).get('country_profiles', []),
-        'taiwan_power_shortage': status.get('taiwan_power_shortage', {}),
-    }
-
-
 def fetch_renewable_news():
     """用DDG查最近一週的相關新聞，涵蓋4個監控分類"""
     try:
@@ -335,60 +324,256 @@ def _pts_text(v):
     return v or ''
 
 
-def build_overview_html(monitored_snapshot):
-    """每週信件固定包含監控範圍現況總結，不管本週有沒有候選異動，比照
-    update_nvidia.py的build_overview_html設計。"""
-    def case_lines(items):
-        rows = ''
-        for it in items or []:
-            name = it.get('name') or it.get('country') or ''
-            date_region = ' · '.join(x for x in [it.get('date'), it.get('region')] if x)
-            detail = (it.get('desc') or _pts_text(it.get('ai_development_status'))
-                      or _pts_text(it.get('energy_availability')) or _pts_text(it.get('operating_status')) or '')
-            date_html = f'<div style="margin-top:4px;font-size:11px;color:#9e9890;">{date_region}</div>' if date_region else ''
-            detail_html = f'<div style="margin-top:5px;padding-left:12px;font-size:12px;color:#6a6460;line-height:1.6;">{bulletize_email(smart_truncate(detail, 160))}</div>' if detail else ''
-            rows += f'''<div style="background:#faf9f7;border-left:3px solid #4a8a6a;border-radius:0 6px 6px 0;padding:10px 14px;margin:8px 0;">
-              <div style="font-size:13px;font-weight:700;color:#2c2a28;line-height:1.5;">{name}</div>
-              {date_html}
-              {detail_html}
-            </div>'''
-        return rows
-
-    sm = monitored_snapshot.get('smart_management', {})
-    ai = monitored_snapshot.get('ai_energy_impact', {})
-    nuc = monitored_snapshot.get('nuclear_country_profiles', [])
-    tps = monitored_snapshot.get('taiwan_power_shortage', {})
-    risk = (tps.get('risk_assessment') or {}).get('label', '')
-
-    sections = [
-        ('🌐', '電力管理現況（國際）', sm.get('international', [])),
-        ('🇹🇼', '電力管理現況（台灣）', sm.get('taiwan', [])),
-        ('🤖', 'AI發展對能源用量的影響', ai.get('country_profiles', [])),
-        ('☢️', '核能專區（各國營運狀況）', nuc),
-    ]
-    blocks = ''
-    for emoji, label, items in sections:
-        n = len(items)
-        blocks += f'''
-        <div style="margin:16px 0;">
-          <div style="font-size:11.5px;font-weight:700;color:#4a8a6a;margin-bottom:6px;">{emoji} {label}（{n}）</div>
-          {case_lines(items)}
-        </div>'''
-    tps_html = f'''
-        <div style="margin:16px 0;">
-          <div style="font-size:11.5px;font-weight:700;color:#4a8a6a;margin-bottom:6px;">🔌 台灣真的缺電嗎？（現行風險燈號：{risk or '—'}）</div>
-          <div style="background:#faf9f7;border-left:3px solid #4a8a6a;border-radius:0 6px 6px 0;padding:10px 14px;margin:8px 0;font-size:12px;color:#6a6460;line-height:1.6;">
-            {bulletize_email(smart_truncate(tps.get('reserve_margin_note') or '', 200))}
-          </div>
-        </div>'''
-    return f'''
-    <div style="margin-top:8px;">
-      <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:#9e9890;margin-bottom:4px;">📌 本週監控範圍現況總結</div>
-      {blocks}{tps_html}
-    </div>'''
+SECTION_LABELS = [
+    # (路徑前綴, 信件段落標題)；依序比對，先中先用；段落順序同頁面
+    ('taiwan_mix', '🇹🇼 台灣能源使用狀況'),
+    ('storage', '🔋 電力儲能發展'),
+    ('critical_minerals', '⛏️ 關鍵原物料供應鏈'),
+    ('nuclear.restart', '☢️ 核能專區（台灣核電重啟）'),
+    ('nuclear.country_profiles', '☢️ 核能專區（各國）'),
+    ('nuclear', '☢️ 核能專區（台灣）'),
+    ('carbon', '🏭 碳排放與能源使用狀況'),
+    ('national_targets', '🎯 各國氣候與能源轉型目標'),
+    ('taiwan_power_shortage', '🔌 台灣真的缺電嗎？'),
+    ('ai_energy_impact', '🤖 AI發展對能源用量的影響'),
+    ('smart_management', '⚡ 電力管理現況'),
+]
+RECENT_DAYS = 90
+RECENT_PER_SECTION = 5
+_FULL_DATE = re.compile(r'(20\d\d)-(\d\d)-(\d\d)')
+# 來源標籤裡的「頁面更新日／下載日」是資料維護日期，不是事件日期，不拿來判斷新進展
+_MAINT_DATE = re.compile(r'更新|下載|頁面日期')
 
 
-def send_email(items, no_change_summary, monitored_snapshot, category_failures=None):
+def _first_date(s):
+    m = _FULL_DATE.search(str(s or ''))
+    if not m:
+        return None
+    try:
+        return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+    except ValueError:
+        return None
+
+
+def _section_of(path):
+    for prefix, label in SECTION_LABELS:
+        if path == prefix or path.startswith(prefix + '.'):
+            return label
+    return None
+
+
+def _point_date(d):
+    """單一點的日期：自身 date／sort 欄位（完整年月日）優先，沒有才取來源標籤中最新的發布日期。"""
+    for k in ('date', 'sort'):
+        dt = _first_date(d.get(k))
+        if dt:
+            return dt
+    best = None
+    srcs = d.get('sources') if isinstance(d.get('sources'), list) else []
+    labels = [s.get('label') for s in srcs if isinstance(s, dict)]
+    if d.get('src_label'):
+        labels.append(d.get('src_label'))
+    for lb in labels:
+        if not lb or _MAINT_DATE.search(str(lb)):
+            continue
+        dt = _first_date(lb)
+        if dt and (best is None or dt > best):
+            best = dt
+    return best
+
+
+def _point_source(d):
+    srcs = d.get('sources') if isinstance(d.get('sources'), list) else []
+    for s in srcs:
+        if isinstance(s, dict) and _safe_url(s.get('url')):
+            return str(s.get('label') or ''), _safe_url(s.get('url'))
+    return str(d.get('src_label') or ''), _safe_url(d.get('src_url'))
+
+
+def collect_recent_progress(status, today, days=RECENT_DAYS):
+    """從 renewable_status.json 找出近一季（today 往前 days 天內）的新進展。
+    只認資料內可查證的完整日期（點自身 date／sort，或來源標籤的發布日期），
+    依頁面段落分組、各段由新到舊、每段最多 RECENT_PER_SECTION 則，同文字去重。"""
+    cutoff = today - timedelta(days=days)
+    found = {}
+    seen = set()
+
+    def walk(o, path, ctx):
+        if isinstance(o, list):
+            for x in o:
+                walk(x, path, ctx)
+            return
+        if not isinstance(o, dict):
+            return
+        if o.get('country'):
+            ctx = str(o.get('country'))
+        body = o.get('text') if isinstance(o.get('text'), str) else o.get('desc')
+        has_src = isinstance(o.get('sources'), list) or o.get('src_url')
+        if isinstance(body, str) and body.strip() and (has_src or o.get('date')):
+            dt = _point_date(o)
+            sec = _section_of(path)
+            if dt and sec and cutoff <= dt <= today:
+                who = o.get('who') or o.get('name') or ''
+                head = '｜'.join(x for x in [ctx, who] if x)
+                key = (sec, body.strip())
+                if key not in seen:
+                    seen.add(key)
+                    lb, url = _point_source(o)
+                    found.setdefault(sec, []).append(
+                        {'date': dt, 'head': head, 'text': body.strip(), 'src_label': lb, 'src_url': url})
+        for k, v in o.items():
+            if k in ('sources', 'weekly_check'):
+                continue
+            walk(v, (path + '.' + k) if path else k, ctx)
+
+    walk(status, '', '')
+    out = []
+    for _, label in SECTION_LABELS:
+        if label in found and label not in [x[0] for x in out]:
+            pts = sorted(found[label], key=lambda p: p['date'], reverse=True)[:RECENT_PER_SECTION]
+            out.append((label, pts))
+    return out
+
+
+C_GREEN, C_BLUE, C_GREY, C_AMBER = '#4a8a6a', '#5a7fa8', '#7a756f', '#a07040'
+
+
+def _card(inner, color, bg='#faf9f7'):
+    return ('<div style="background:%s;border-left:3px solid %s;padding:14px 16px;'
+            'margin:10px 0;border-radius:0 6px 6px 0;">%s</div>' % (bg, color, inner))
+
+
+def _head(title, color):
+    return ('<h3 style="margin:22px 0 4px;font-size:14px;font-weight:700;color:%s;'
+            'border-bottom:2px solid %s33;padding-bottom:6px;">%s</h3>' % (color, color, _e(title)))
+
+
+def _src_link(url, label='來源連結 →'):
+    url = _safe_url(url)
+    if not url:
+        return ''
+    return ('<div style="margin-top:6px;font-size:11px;"><a href="%s" style="color:%s;">%s</a></div>'
+            % (_e(url), C_GREEN, _e(label)))
+
+
+def _update_cards(items):
+    out = ''
+    for it in items:
+        cat = CATEGORY_LABELS.get(it.get('category', ''), it.get('category', ''))
+        act = ACTION_LABELS.get(it.get('action', ''), it.get('action', ''))
+        fields = it.get('fields') or {}
+        fields_html = ''
+        for k, v in fields.items():
+            lab = _field_label(k)
+            val = _pts_text(v) if isinstance(v, list) else v
+            val = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+            body = bulletize_email(_e(val)) if len(val) > 40 else _e(val)
+            fields_html += ('<div style="font-size:13px;color:#4a4744;margin-top:4px;line-height:1.6;">'
+                            + ('<b>%s：</b>' % _e(lab) if lab else '') + body + '</div>')
+        title = (it.get('target') or '').strip()
+        if not title:
+            labels = [_field_label(k) for k in fields if _field_label(k)]
+            title = '、'.join(labels) if labels else '新增項目'
+        tag = ('<div style="margin-bottom:6px;font-size:11px;">'
+               '<span style="font-weight:700;color:%s;background:#4a8a6a18;padding:2px 8px;border-radius:10px;">%s</span>'
+               '&nbsp;&nbsp;<span style="color:#888;">%s</span></div>' % (C_GREEN, _e(cat), _e(act)))
+        reason = ('<div style="background:#f0ede9;border-radius:5px;padding:8px 12px;font-size:12px;'
+                  'color:#6a6460;margin-top:8px;line-height:1.6;">'
+                  '<div style="font-size:10px;letter-spacing:.6px;color:#9e9890;margin-bottom:4px;">查證依據</div>'
+                  '%s</div>' % bulletize_email(_e(it.get('reason', ''))))
+        inner = (tag + '<div style="font-size:14px;font-weight:700;color:#2c2a28;margin-bottom:4px;">%s</div>'
+                 % _e(title) + fields_html + reason + _src_link(it.get('source')))
+        out += _card(inner, C_GREEN)
+    return out
+
+
+def _recent_cards(groups):
+    out = ''
+    for label, pts in groups:
+        out += _head(label, C_BLUE)
+        for p in pts:
+            meta = p['date'].isoformat() + (('　' + p['head']) if p['head'] else '')
+            inner = ('<div style="font-size:11px;color:#9e9890;margin-bottom:4px;">%s</div>'
+                     '<div style="font-size:13px;color:#4a4744;line-height:1.6;">%s</div>'
+                     % (_e(meta), _e(smart_truncate(p['text'], 160))))
+            src_txt = ('來源：' + p['src_label'] + ' →') if p['src_label'] else '來源連結 →'
+            out += _card(inner + _src_link(p['src_url'], src_txt), C_BLUE)
+    return out
+
+
+def build_email_html(items, no_change_summary, status, category_failures=None, today=None):
+    """組週查證信（純函式，不寄信）。主體：本次排查的更新項（候選，待人工複核）；
+    本週無更新時改列近一季新進展。版面照 CC spec 12.4（禁 position／flex／grid）。"""
+    today = today or NOW.date()
+    date_str = today.isoformat()
+    subject = '🌱 Renewable Tracker 週查證 %s' % date_str
+    tps = (status or {}).get('taiwan_power_shortage') or {}
+    ra = tps.get('risk_assessment') or {}
+    risk_label = ra.get('label') or '—'
+
+    fail_html = ''
+    if category_failures:
+        fail_note = '部分類別查證失敗（' + '；'.join(category_failures) + '），其餘分類查證結果如常。'
+        fail_html = ('<div style="background:#fff8f0;border-left:3px solid #c07030;padding:10px 14px;'
+                     'margin:14px 0 0;font-size:13px;color:#805020;border-radius:0 6px 6px 0;line-height:1.6;">'
+                     '⚠️ %s</div>' % bulletize_email(_e(fail_note)))
+
+    recent = [] if items else collect_recent_progress(status or {}, today)
+    n_recent = sum(len(p) for _, p in recent)
+    since = (today - timedelta(days=RECENT_DAYS)).isoformat()
+    if items:
+        lines = ['本次排查發現 %d 項候選更新，待人工複核後才會套用到頁面' % len(items)]
+    else:
+        lines = [no_change_summary or '本週查證後判斷現有資料仍準確。',
+                 ('本週無更新項，下方改列近一季（%s 起）新進展 %d 則' % (since, n_recent)) if n_recent
+                 else ('本週無更新項，近一季（%s 起）資料中也沒有標註日期的新進展' % since)]
+    lines.append('台灣缺電風險燈號（本頁判斷、非官方）：%s' % risk_label)
+    summary = ('<div style="background:#fdf8f0;border:1px solid #d4b060;border-radius:8px;'
+               'padding:14px 16px;margin:18px 0 0;">'
+               '<div style="font-size:14px;font-weight:700;color:#8a6a20;margin-bottom:8px;">📋 本週摘要</div>'
+               + ''.join('<div style="border-left:2px solid #d4b060;padding:3px 0 3px 10px;margin-top:4px;'
+                         'font-size:13px;line-height:1.6;color:#4a4744;">%s</div>' % _e(x) for x in lines)
+               + '</div>')
+
+    if items:
+        main_html = _head('🆕 本次排查的更新項（待人工複核）', C_GREEN) + _update_cards(items)
+    elif recent:
+        main_html = _recent_cards(recent)
+    else:
+        main_html = ''
+
+    rationale = ra.get('rationale') or ''
+    note = ra.get('criteria_note') or ''
+    risk_inner = ('<div style="font-size:13px;font-weight:700;color:#2c2a28;">現行風險燈號：%s</div>' % _e(risk_label)
+                  + ('<div style="font-size:13px;color:#4a4744;line-height:1.6;margin-top:6px;">%s</div>'
+                     % bulletize_email(_e(rationale)) if rationale else '')
+                  + ('<div style="font-size:11px;color:#9e9890;line-height:1.6;margin-top:6px;">%s</div>'
+                     % _e(note) if note else ''))
+    risk_html = _head('🔌 台灣真的缺電嗎？（現行風險燈號：%s）' % risk_label, C_AMBER) + _card(risk_inner, C_AMBER)
+
+    link = 'https://resolutetinging.github.io/renewable-tracker/renewable_tracker.html'
+    button = ('<a href="%s" style="display:inline-block;background:%s;color:#ffffff;padding:10px 24px;'
+              'border-radius:8px;font-size:13px;font-weight:700;text-decoration:none;">🔗 查看完整 Dashboard →</a>'
+              % (link, C_GREEN))
+    doc = (
+        '<!DOCTYPE html><html><head><meta charset="utf-8"><title>' + _e(subject) + '</title></head>'
+        '<body style="margin:0;padding:0;background:#eceae6;">'
+        '<table width="100%" cellpadding="0" cellspacing="0" style="background:#eceae6;"><tr><td align="center">'
+        '<table width="620" cellpadding="0" cellspacing="0" style="max-width:620px;width:100%;'
+        'background:#faf9f7;font-family:\'Segoe UI\',sans-serif;">'
+        '<tr><td style="padding:24px 28px;color:#4a4744;">'
+        '<div style="padding-bottom:14px;border-bottom:1px solid #d8d4ce;">'
+        '<div style="font-size:20px;font-weight:800;color:#2c2a28;">🌱 Renewable Tracker 週查證</div>'
+        '<div style="font-size:13px;color:#9e9890;margin-top:4px;">' + _e(date_str) + ' &nbsp;&middot;&nbsp; 自動更新</div></div>'
+        + fail_html + summary + main_html + risk_html +
+        '<div style="margin-top:28px;padding-top:18px;border-top:1px solid #d8d4ce;text-align:center;">' + button +
+        '<div style="margin-top:12px;font-size:11px;color:#b0b0b0;">Renewable Tracker · 週查證 · 自動產生 · '
+        + _e(date_str) + '</div></div>'
+        '</td></tr></table></td></tr></table></body></html>')
+    return subject, doc
+
+
+def send_email(items, no_change_summary, status, category_failures=None):
     """獨立信件，收件人只送GitHub Secret設定的NOTIFY_EMAIL。
     category_failures獨立於items/no_change_summary之外渲染，不管items是否為空
     都會顯示，避免「部分類別失敗+其餘類別有候選異動」時失敗訊息被靜默吞掉。"""
@@ -404,81 +589,12 @@ def send_email(items, no_change_summary, monitored_snapshot, category_failures=N
     from email.mime.text import MIMEText
     from email.mime.multipart import MIMEMultipart
 
-    subject = f'🌱 Renewable Tracker 概況 {DATE_STR}'
-    changes_html = ''
-    if items:
-        cards = ''
-        for it in items:
-            cat = CATEGORY_LABELS.get(it.get('category', ''), it.get('category', ''))
-            act = ACTION_LABELS.get(it.get('action', ''), it.get('action', ''))
-            # 10-05：LLM/新聞內容一律 escape 再進 HTML；來源連結只放行 http(s)
-            src_url = _safe_url(it.get('source'))
-            src = f'<div style="margin-top:6px;font-size:11px;"><a href="{_e(src_url)}" style="color:#4a8a6a;">來源連結 →</a></div>' if src_url else ''
-            fields = it.get('fields') or {}
-            fields_html = ''.join(
-                f'<div style="font-size:12px;color:#6a6460;margin-top:4px;">'
-                + (f'<b>{_e(_field_label(k))}：</b>' if _field_label(k) else '')
-                + f'{bulletize_email(_e(v)) if isinstance(v, str) and len(v) > 40 else _e(v)}</div>'
-                for k, v in fields.items()
-            )
-            title = (it.get('target') or '').strip()
-            if not title:
-                labels = [_field_label(k) for k in fields if _field_label(k)]
-                title = '、'.join(labels) if labels else '新增項目'
-            title = f'{cat}｜{title}' if it.get('action') == 'add' and title != '新增項目' and cat not in title else title
-            cards += f'''
-            <div style="background:#faf9f7;border-left:3px solid #4a8a6a;padding:14px 16px;margin:10px 0;border-radius:0 6px 6px 0;">
-              <div style="display:flex;gap:8px;margin-bottom:6px;">
-                <span style="font-size:11px;font-weight:700;color:#4a8a6a;background:#4a8a6a18;padding:2px 8px;border-radius:10px;">{_e(cat)}</span>
-                <span style="font-size:11px;color:#888;">{_e(act)}</span>
-              </div>
-              <div style="font-size:14px;font-weight:700;color:#2c2a28;margin-bottom:6px;">{_e(title)}</div>
-              {fields_html}
-              <div style="background:#f0ede9;border-radius:5px;padding:8px 12px;font-size:12px;color:#6a6460;margin-top:8px;">
-                <span style="font-size:10px;text-transform:uppercase;letter-spacing:.6px;color:#9e9890;display:block;margin-bottom:4px;">查證依據</span>
-                {bulletize_email(_e(it.get("reason","")))}
-              </div>
-              {src}
-            </div>'''
-        changes_html = f'''
-        <div style="margin-bottom:20px;">
-          <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:#9e9890;margin-bottom:8px;">🆕 本週偵測到候選異動（待人工複核）</div>
-          {cards}
-        </div>'''
-    else:
-        summary = no_change_summary or '本週查證後判斷現有資料仍準確。'
-        changes_html = f'''
-        <div style="background:#faf9f7;border-left:3px solid #4a8a6a;padding:14px 16px;border-radius:0 6px 6px 0;font-size:13px;color:#4a4744;line-height:1.6;margin-bottom:20px;">
-          {bulletize_email(summary)}
-        </div>'''
-    fail_html = ''
-    if category_failures:
-        fail_note = '部分類別查證失敗（' + '；'.join(category_failures) + '），其餘分類查證結果如常。'
-        fail_html = f'''
-        <div style="background:#faf3ea;border-left:3px solid #c08040;padding:12px 16px;border-radius:0 6px 6px 0;font-size:12px;color:#8a5a30;line-height:1.6;margin-bottom:16px;">
-          ⚠️ {bulletize_email(fail_note)}
-        </div>'''
-    body_html = fail_html + changes_html + build_overview_html(monitored_snapshot)
-
-    html = f'''<html><body style="font-family:'Segoe UI',sans-serif;max-width:620px;margin:auto;padding:0;background:#eceae6;color:#2c2a28;">
-      <div style="background:#faf9f7;padding:24px 28px;">
-        <div style="border-bottom:1px solid #d8d4ce;padding-bottom:16px;margin-bottom:20px;">
-          <div style="font-size:20px;font-weight:800;color:#2c2a28;">🌱 Renewable Tracker 概況</div>
-          <div style="font-size:13px;color:#9e9890;margin-top:4px;">{DATE_STR} &nbsp;·&nbsp; 每週自動查證（僅監控案例/政策類欄位）</div>
-        </div>
-        {body_html}
-        <div style="border-top:1px solid #d8d4ce;padding-top:16px;margin-top:20px;text-align:center;">
-          <a href="https://resolutetinging.github.io/renewable-tracker/renewable_tracker.html" style="display:inline-block;background:#4a8a6a;color:#fff;padding:10px 24px;border-radius:8px;font-size:13px;font-weight:700;text-decoration:none;">🔗 查看完整 Dashboard →</a>
-          <div style="font-size:11px;color:#b0b0b0;margin-top:12px;">Renewable Tracker · 週查證 · 自動產生 · {DATE_STR}</div>
-        </div>
-      </div>
-    </body></html>'''
-
+    subject, html_doc = build_email_html(items, no_change_summary, status, category_failures)
     msg = MIMEMultipart('alternative')
     msg['Subject'] = subject
     msg['From'] = user
     msg['To'] = ','.join(recipients)
-    msg.attach(MIMEText(html, 'html', 'utf-8'))
+    msg.attach(MIMEText(html_doc, 'html', 'utf-8'))
     try:
         with smtplib.SMTP_SSL('smtp.gmail.com', 465) as s:
             s.login(user, pwd)
@@ -498,8 +614,6 @@ def main():
         print("  ⚠ 找不到 data/renewable_status.json，中止")
         return
 
-    monitored = build_monitored_snapshot(status)
-
     print("📰 蒐集相關新聞（過去一週）...")
     news = fetch_renewable_news()
     print(f"  → 共 {len(news)} 則片段")
@@ -508,7 +622,7 @@ def main():
         print("  → 本週未蒐集到任何新聞片段，跳過Groq呼叫（避免無佐證卻要求提出異動）")
         status['weekly_check'] = {'last_checked': DATE_STR}
         save_json(STATUS_PATH, status)
-        send_email([], '本週未蒐集到相關新聞片段，僅更新查證時間戳，未進行內容查證。', monitored)
+        send_email([], '本週未蒐集到相關新聞片段，僅更新查證時間戳，未進行內容查證。', status)
         print("✅ 完成（本週無新聞片段，僅更新查證時間戳）\n")
         return
 
@@ -550,7 +664,7 @@ def main():
         # 誠實反映「這週其實沒查證成功」。
         fail_summary = '；'.join(category_failures)
         print(f"  ⚠ 4大分類全數查證失敗，本次不更新任何內容：{fail_summary}")
-        send_email([], f'本週自動查證因技術問題失敗（{fail_summary}），現有資料未變動，將於下次排程自動重試。', monitored)
+        send_email([], f'本週自動查證因技術問題失敗（{fail_summary}），現有資料未變動，將於下次排程自動重試。', status)
         return
 
     # email只顯示一句固定摘要，不逐類拼接LLM各自產生的「沒變」句子——4句話拼接
@@ -575,7 +689,7 @@ def main():
         print(f"  → 共偵測到 {len(all_items)} 項候選異動，已寫入 data/renewable_pending_review.json（未套用，待人工複核）")
     else:
         print(f"  → 本週查證後無需更新：{no_change_summary}")
-    send_email(all_items, no_change_summary, monitored, category_failures=category_failures)
+    send_email(all_items, no_change_summary, status, category_failures=category_failures)
     # git commit/push 交給 GitHub Actions 的 git-auto-commit-action 處理，
     # 本腳本只負責寫檔案，不自己動 git
     print("✅ 完成\n")
