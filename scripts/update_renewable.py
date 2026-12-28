@@ -549,7 +549,7 @@ def build_email_html(items, no_change_summary, status, category_failures=None, t
                      % bulletize_email(_e(rationale)) if rationale else '')
                   + ('<div style="font-size:11px;color:#9e9890;line-height:1.6;margin-top:6px;">%s</div>'
                      % _e(note) if note else ''))
-    risk_html = _head('🔌 台灣真的缺電嗎？（現行風險燈號：%s）' % risk_label, C_AMBER) + _card(risk_inner, C_AMBER)
+    risk_html = _head('🚦 缺電風險燈號：%s' % risk_label, C_AMBER) + _card(risk_inner, C_AMBER)
 
     link = 'https://resolutetinging.github.io/renewable-tracker/renewable_tracker.html'
     button = ('<a href="%s" style="display:inline-block;background:%s;color:#ffffff;padding:10px 24px;'
